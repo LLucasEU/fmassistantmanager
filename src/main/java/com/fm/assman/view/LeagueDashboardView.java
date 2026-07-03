@@ -9,13 +9,17 @@ import com.fm.assman.ui.Theme;
 import javafx.geometry.HPos;
 import javafx.geometry.Insets;
 import javafx.geometry.Pos;
+import javafx.geometry.Side;
 import javafx.scene.Group;
 import javafx.scene.Node;
 import javafx.scene.canvas.Canvas;
 import javafx.scene.chart.*;
 import javafx.scene.control.Button;
+import javafx.scene.control.ContextMenu;
 import javafx.scene.control.Label;
+import javafx.scene.control.MenuItem;
 import javafx.scene.control.ScrollPane;
+import javafx.scene.control.TextField;
 import javafx.scene.layout.*;
 
 import java.nio.charset.StandardCharsets;
@@ -23,6 +27,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -67,9 +72,10 @@ public class LeagueDashboardView {
     private int       statIdx  = 0;               // attribut sélectionné dans le jeu actif
     private TopMode   topMode  = TopMode.JOUEUR;  // mode du TOP 5 attributs (Joueur par défaut)
     private int       xiAgeIdx = 0;               // filtre d'âge du terrain : 0 TOUS · 1 U21 · 2 U18
-    private int       leagueIdx = 0;              // ligue affichée : 0 = L1 · 1 = LDC
+    private int       leagueIdx = 0;              // ligue affichée : 0 = L1 · 1 = LDC · 2 = WORLD
+    private String    worldQuery = "";            // recherche nation (WORLD), persistante entre reconstructions
     private Map<String, String> clubIds = new HashMap<>();   // nom de club → id (pour les logos)
-    private List<Player> l1Players = List.of(), ldcPlayers = List.of(), mineRef = List.of();
+    private List<Player> l1Players = List.of(), ldcPlayers = List.of(), worldPlayers = List.of(), mineRef = List.of();
 
     public LeagueDashboardView(PlayerScorer scorer, LineupService lineups) {
         this.scorer  = scorer;
@@ -78,48 +84,82 @@ public class LeagueDashboardView {
 
     /**
      * @param league tous les joueurs de la ligue importée
+     * @param world  tous les joueurs importés via « Joueurs - Ligue & World » (WORLD)
      * @param mine   mes joueurs (import club) — pour la note moyenne de mon équipe
      */
-    public Node build(List<Player> l1, List<Player> ldc, List<Player> mine) {
-        this.l1Players  = l1  != null ? l1  : List.of();
-        this.ldcPlayers = ldc != null ? ldc : List.of();
-        this.mineRef    = mine != null ? mine : List.of();
+    public Node build(List<Player> l1, List<Player> ldc, List<Player> world, List<Player> mine) {
+        this.l1Players    = l1    != null ? l1    : List.of();
+        this.ldcPlayers   = ldc   != null ? ldc   : List.of();
+        this.worldPlayers = world != null ? world : List.of();
+        this.mineRef      = mine  != null ? mine  : List.of();
 
         VBox content = new VBox(12);
         content.setPadding(new Insets(0, 14, 14, 14));
 
-        Runnable render = () -> {
-            List<Player> league = leagueIdx == 1 ? ldcPlayers : l1Players;
+        HBox rightBox = new HBox();   // espace fantôme (équilibre visuel du sélecteur de ligue), toujours vide
+
+        // Tableaux à une case : permettent aux lambdas de se référencer elles-mêmes / entre
+        // elles (référence à soi-même impossible directement pour une variable locale).
+        Runnable[] renderRef = new Runnable[1];
+        Runnable[] middleRef = new Runnable[1];
+        // Rafraîchit tout le dashboard ET le sélecteur du milieu (son champ de recherche doit
+        // refléter la sélection) — utilisé quand worldQuery change autrement que par la frappe
+        // (clic sur une barre du graphique rating moyen, croix d'effacement, changement de ligue).
+        Runnable fullRefresh = () -> { renderRef[0].run(); middleRef[0].run(); };
+
+        renderRef[0] = () -> {
+            List<Player> league = switch (leagueIdx) {
+                case 1  -> ldcPlayers;
+                case 2  -> worldPlayers;
+                default -> l1Players;
+            };
             if (league.isEmpty()) { content.getChildren().setAll(emptyState()); return; }
             // Exclut les joueurs prêtés hors-ligue (affichés sous leur club de prêt).
             List<Player> leagueClubs = retainLeagueClubs(league);
+            // Filtre d'âge (TOUS/U21/U18) : s'applique à tout le dashboard (terrain, TOP joueurs,
+            // rating moyen par équipe, résumé, salaires), pas seulement au terrain.
+            leagueClubs = xiAgeFilter(leagueClubs);
             clubIds = leagueClubs.stream()
                     .filter(p -> p.club != null && p.clubId != null && !p.clubId.isBlank())
                     .collect(Collectors.toMap(p -> p.club, p -> p.clubId, (a, b) -> a));
             String myClub = clubName(mineRef);
             List<Player> l = applyFilter(leagueClubs);
-            Node main = mainLayout(l, leagueClubs, myClub);
+            // Recherche WORLD (nation) : restreint terrain, TOP joueurs, salaires et notes
+            // moyennes à la sélection — sauf la tuile « rating moyen par équipe » qui reste une
+            // vue d'ensemble (surbrillance uniquement, cf. isWorldMatch/isWorldNationMatch).
+            List<Player> selected     = applyWorldSearch(l);
+            List<Player> selectedFull = applyWorldSearch(leagueClubs);
+            Node main = mainLayout(l, selected, selectedFull, myClub, fullRefresh);
             VBox.setVgrow(main, Priority.ALWAYS);   // la grille absorbe l'espace, la bande salaires se cale en bas
-            content.getChildren().setAll(
-                    summaryCard(l, myClub),
-                    main,
-                    salaryTile(leagueClubs, myClub));
+            // Sur WORLD (vue nation) : pas de carte résumé (note moyenne ligue/équipe) ni de
+            // tuile salaires, sans objet pour une sélection de nation.
+            List<Node> children = new ArrayList<>();
+            if (leagueIdx != 2) children.add(summaryCard(selected, myClub));
+            children.add(main);
+            if (leagueIdx != 2) children.add(salaryTile(selectedFull, myClub));
+            content.getChildren().setAll(children);
         };
+        Runnable render = renderRef[0];
         render.run();
 
-        // Sélecteur de ligue (gauche) + sélecteur de poste (centré), épinglés en haut.
-        HBox leagueSel = segmentSelector(new String[]{"L1", "LDC"}, leagueIdx, Theme.BG_ELEVATED,
-                idx -> { leagueIdx = idx; render.run(); });
-        // Sélecteur de poste centré sur TOUTE la largeur : un espace fantôme à droite, de
+        // Sélecteur du milieu : poste (TOUS/CHAMP/GARDIENS) normalement, ou recherche de nation
+        // (+ croix pour effacer) quand la ligue affichée est WORLD.
+        HBox middleSel = new HBox();
+        middleSel.setAlignment(Pos.CENTER);
+        middleRef[0] = () -> middleSel.getChildren().setAll(
+                leagueIdx == 2 ? worldSearchBox(render, fullRefresh) : posSelector(render));
+        Runnable refreshMiddleSel = middleRef[0];
+        refreshMiddleSel.run();
+
+        // Sélecteur de ligue (gauche) + sélecteur du milieu, épinglés en haut.
+        HBox leagueSel = segmentSelector(new String[]{"L1", "LDC", "WORLD"}, leagueIdx, Theme.BG_ELEVATED,
+                idx -> { leagueIdx = idx; worldQuery = ""; render.run(); refreshMiddleSel.run(); });
+        // Sélecteur du milieu centré sur TOUTE la largeur : un espace fantôme à droite, de
         // même largeur que le sélecteur de ligue à gauche, équilibre les deux côtés.
-        HBox posSel = posSelector(render);
         Region sL = new Region(); HBox.setHgrow(sL, Priority.ALWAYS);
         Region sR = new Region(); HBox.setHgrow(sR, Priority.ALWAYS);
-        Region rightBalance = new Region();
-        rightBalance.minWidthProperty().bind(leagueSel.widthProperty());
-        rightBalance.prefWidthProperty().bind(leagueSel.widthProperty());
-        rightBalance.maxWidthProperty().bind(leagueSel.widthProperty());
-        HBox selectorRow = new HBox(leagueSel, sL, posSel, sR, rightBalance);
+        rightBox.minWidthProperty().bind(leagueSel.widthProperty());
+        HBox selectorRow = new HBox(leagueSel, sL, middleSel, sR, rightBox);
         selectorRow.setAlignment(Pos.CENTER_LEFT);
         selectorRow.setPadding(new Insets(14, 14, 12, 14));
         selectorRow.setStyle("-fx-background-color:" + Theme.BG_WINDOW + ";");
@@ -144,6 +184,103 @@ public class LeagueDashboardView {
         return segmentSelector(new String[]{"TOUS", "CHAMP", "GARDIENS"},
                 filter.ordinal(), Theme.BG_ELEVATED,
                 idx -> { filter = PosFilter.values()[idx]; onChange.run(); });
+    }
+
+    /**
+     * Champ de recherche autocomplete (WORLD) : filtre par nation. Les suggestions viennent
+     * des premières nationalités distinctes de {@link #worldPlayers} ; la saisie filtre
+     * {@code onChange} (re-rend le tableau de bord) à chaque frappe.
+     */
+    private TextField worldSearchField(Runnable onChange) {
+        TextField field = new TextField(worldQuery);
+        field.setPromptText("Rechercher une nation…");
+        field.setPrefWidth(220);
+        field.setStyle("-fx-background-color:" + Theme.BG_ELEVATED + ";-fx-text-fill:" + Theme.TEXT_PRIMARY + ";"
+                + "-fx-prompt-text-fill:" + Theme.TEXT_MUTED + ";-fx-font-size:11px;-fx-padding:5 14 5 14;"
+                + "-fx-background-radius:14;-fx-border-color:" + Theme.BORDER + ";-fx-border-radius:14;");
+
+        List<String> values = distinctNations(worldPlayers);
+        ContextMenu suggestions = new ContextMenu();
+
+        field.textProperty().addListener((obs, ov, nv) -> {
+            worldQuery = nv;
+            onChange.run();
+            String q = nv == null ? "" : nv.trim().toLowerCase(java.util.Locale.FRANCE);
+            if (q.isEmpty()) { suggestions.hide(); return; }
+            List<String> matches = values.stream()
+                    .filter(v -> v.toLowerCase(java.util.Locale.FRANCE).contains(q))
+                    .limit(8).toList();
+            if (matches.isEmpty()) { suggestions.hide(); return; }
+            suggestions.getItems().setAll(matches.stream().map(v -> {
+                MenuItem mi = new MenuItem(v);
+                mi.setOnAction(e -> { field.setText(v); field.positionCaret(v.length()); suggestions.hide(); });
+                return mi;
+            }).toList());
+            if (!suggestions.isShowing()) suggestions.show(field, Side.BOTTOM, 0, 0);
+        });
+        field.focusedProperty().addListener((obs, was, is) -> { if (!is) suggestions.hide(); });
+        return field;
+    }
+
+    /**
+     * Recherche de nation centrée (WORLD) : champ + croix d'effacement. {@code onType} est
+     * appelé à chaque frappe (re-rend le dashboard sans reconstruire le champ, pour ne pas
+     * perdre le focus) ; {@code onClear} reconstruit tout (dashboard + ce composant) après un
+     * changement externe (clic sur la croix).
+     */
+    private HBox worldSearchBox(Runnable onType, Runnable onClear) {
+        TextField field = worldSearchField(onType);
+
+        Button clear = new Button("✕");
+        clear.setStyle("-fx-background-color:transparent;-fx-text-fill:" + Theme.TEXT_MUTED + ";-fx-font-size:12px;"
+                + "-fx-font-weight:bold;-fx-cursor:hand;-fx-background-radius:12;-fx-padding:3 8 3 8;"
+                + "-fx-border-color:" + Theme.BORDER + ";-fx-border-radius:12;");
+        clear.setTooltip(new javafx.scene.control.Tooltip("Effacer le filtre"));
+        clear.setOnAction(e -> { worldQuery = ""; onClear.run(); });
+
+        HBox box = new HBox(6, field, clear);
+        box.setAlignment(Pos.CENTER);
+        return box;
+    }
+
+    /** Première nationalité distincte (triée), pour les suggestions de recherche WORLD. */
+    private static List<String> distinctNations(List<Player> players) {
+        return players.stream()
+                .map(p -> firstNationality(p.nationalities))
+                .filter(n -> n != null && !n.isBlank())
+                .distinct().sorted(String.CASE_INSENSITIVE_ORDER).toList();
+    }
+
+    /**
+     * {@code true} si la première nationalité du joueur correspond à la recherche WORLD active
+     * (mis en avant dans le dashboard, en plus de mon club).
+     */
+    private boolean isWorldMatch(Player p) {
+        if (leagueIdx != 2 || worldQuery == null || worldQuery.isBlank()) return false;
+        String q = worldQuery.trim().toLowerCase(java.util.Locale.FRANCE);
+        String nation = firstNationality(p.nationalities);
+        return nation != null && nation.toLowerCase(java.util.Locale.FRANCE).contains(q);
+    }
+
+    /** {@code true} si {@code nation} correspond à la recherche WORLD active. */
+    private boolean isWorldNationMatch(String nation) {
+        if (leagueIdx != 2 || worldQuery == null || worldQuery.isBlank()) return false;
+        return nation != null && nation.toLowerCase(java.util.Locale.FRANCE)
+                .contains(worldQuery.trim().toLowerCase(java.util.Locale.FRANCE));
+    }
+
+    /**
+     * Filtre par première nationalité selon la recherche WORLD active : restreint le terrain,
+     * le TOP joueurs, les salaires et les notes moyennes à la nation choisie. Sans effet hors
+     * WORLD ou si la recherche est vide.
+     */
+    private List<Player> applyWorldSearch(List<Player> players) {
+        if (leagueIdx != 2 || worldQuery == null || worldQuery.isBlank()) return players;
+        String q = worldQuery.trim().toLowerCase(java.util.Locale.FRANCE);
+        return players.stream().filter(p -> {
+            String nation = firstNationality(p.nationalities);
+            return nation != null && nation.toLowerCase(java.util.Locale.FRANCE).contains(q);
+        }).toList();
     }
 
     /** Pastille segmentée générique : un bouton par label, segment {@code selected} en actif. */
@@ -207,9 +344,17 @@ public class LeagueDashboardView {
     /** Carte 2 colonnes (50/50) : note moyenne de la ligue · note moyenne de mon équipe. */
     private Node summaryCard(List<Player> league, String myClub) {
         double leagueAvg = avgRating(league);
-        double mineAvg   = avgRating(teamPlayers(league, myClub));
+        // Filtre d'âge actif (U21/U18) : moyenne sur tous les joueurs (déjà filtrés par âge),
+        // pas seulement les 20 meilleurs (cf. teamRatingChart).
+        double mineAvg = xiAgeIdx != 0 ? avgRating(teamPlayers(league, myClub))
+                                       : avgRatingTopN(teamPlayers(league, myClub), 20);
 
-        VBox col1 = summaryColumn("NOTE MOYENNE DE LA LIGUE", leagueAvg, null);
+        // Recherche WORLD active : la colonne « ligue » reflète la perspective du club/nation
+        // choisi(e) plutôt que l'ensemble de la ligue.
+        String col1Label = (leagueIdx == 2 && worldQuery != null && !worldQuery.isBlank())
+                ? "NOTE MOYENNE DE " + worldQuery.trim().toUpperCase(java.util.Locale.FRANCE)
+                : "NOTE MOYENNE DE LA LIGUE";
+        VBox col1 = summaryColumn(col1Label, leagueAvg, null);
         VBox col2 = summaryColumn("NOTE MOYENNE DE " + teamLabel(myClub), mineAvg, leagueAvg);
         col1.setMaxHeight(Double.MAX_VALUE);
         col2.setMaxHeight(Double.MAX_VALUE);
@@ -265,15 +410,30 @@ public class LeagueDashboardView {
     }
 
     /**
-     * Liste de barres horizontales (custom) : rating moyen de chaque club, la plus haute en
-     * haut. Affiche le <b>logo</b> du club (repli id) ; mon club surligné en accent.
+     * Liste de barres horizontales (custom) : rating moyen de chaque club (ou nation, sur
+     * WORLD), la plus haute en haut — moyenne calculée sur les 20 meilleurs joueurs (23 pour
+     * une nation), classés par rating. Affiche le <b>logo</b> du club (repli id) ou le drapeau
+     * de la nation ; mon club (ou la recherche active) surligné en accent.
+     * Sur WORLD, cliquer une barre équivaut à taper cette nation dans la recherche.
      */
-    private Node teamRatingChart(List<Player> league, String myClub) {
-        List<Map.Entry<String, Double>> ranked = league.stream()
-                .filter(p -> p.club != null && !p.club.isBlank())
-                .collect(Collectors.groupingBy(p -> p.club))
-                .entrySet().stream()
-                .map(e -> Map.entry(e.getKey(), avgRating(e.getValue())))
+    private Node teamRatingChart(List<Player> league, String myClub, Runnable onWorldSelect) {
+        boolean byNation = leagueIdx == 2;
+        int capN = byNation ? 23 : 20;
+
+        Map<String, List<Player>> grouped = byNation
+                ? league.stream()
+                        .filter(p -> p.nationalities != null && !p.nationalities.isBlank())
+                        .collect(Collectors.groupingBy(p -> firstNationality(p.nationalities)))
+                : league.stream()
+                        .filter(p -> p.club != null && !p.club.isBlank())
+                        .collect(Collectors.groupingBy(p -> p.club));
+
+        // Filtre d'âge actif (U21/U18) : moyenne sur tous les joueurs (déjà filtrés par âge),
+        // pas seulement les {@code capN} meilleurs — sinon un effectif jeune trop réduit
+        // fausserait la comparaison entre clubs/nations.
+        boolean ageActive = xiAgeIdx != 0;
+        List<Map.Entry<String, Double>> ranked = grouped.entrySet().stream()
+                .map(e -> Map.entry(e.getKey(), ageActive ? avgRating(e.getValue()) : avgRatingTopN(e.getValue(), capN)))
                 .filter(e -> e.getValue() > 0)
                 .sorted(Map.Entry.<String, Double>comparingByValue().reversed())
                 .toList();
@@ -291,7 +451,9 @@ public class LeagueDashboardView {
                 String name = e.getKey();
                 double v   = e.getValue();
                 int    rnd = (int) Math.round(v);
-                boolean mine = myClub != null && myClub.equals(name);
+                boolean mine = byNation
+                        ? isWorldNationMatch(name)
+                        : (myClub != null && myClub.equals(name));
                 double frac = Math.max(0.04, Math.min(1.0, (v - lo) / span));
                 String color = Styles.ratingScoreColor(rnd);
 
@@ -300,8 +462,10 @@ public class LeagueDashboardView {
                 rk.setStyle("-fx-text-fill:" + (mine ? Theme.ACCENT : Theme.TEXT_MUTED) + ";-fx-font-size:11px;"
                         + (mine ? "-fx-font-weight:bold;" : ""));
 
-                HBox logoBox = new HBox(ClubLogos.cellNode(clubIds.get(name), name, 20));
-                logoBox.setMinWidth(30); logoBox.setPrefWidth(30); logoBox.setAlignment(Pos.CENTER);
+                Node icon = byNation ? PlayerTableView.flagBox(name, 22, 16) : ClubLogos.cellNode(clubIds.get(name), name, 20);
+                HBox logoBox = new HBox(icon);
+                logoBox.setAlignment(Pos.CENTER);
+                logoBox.setMinWidth(30); logoBox.setPrefWidth(30);
 
                 HBox track = new HBox();
                 HBox.setHgrow(track, Priority.ALWAYS);
@@ -322,6 +486,11 @@ public class LeagueDashboardView {
                 row.setMinHeight(26);
                 row.setPadding(new Insets(1, 4, 1, 4));
                 if (mine) row.setStyle("-fx-background-color:" + Theme.ACCENT + "20;-fx-background-radius:5;");
+                if (leagueIdx == 2) {
+                    // Clic = sélectionne ce club/nation dans la recherche (comme si tapé).
+                    row.setStyle(row.getStyle() + "-fx-cursor:hand;");
+                    row.setOnMouseClicked(evt -> { worldQuery = name; onWorldSelect.run(); });
+                }
                 rowsBox.getChildren().add(row);
             }
         }
@@ -347,71 +516,125 @@ public class LeagueDashboardView {
 
     /** Logo du club + nom de l'équipe à côté (repli id si pas de logo). */
     private Node clubWithName(String clubId, String clubName, double logoSize) {
+        return clubWithName(clubId, clubName, logoSize, true);
+    }
+
+    /** Variante sans logo ({@code showLogo} false) : juste le nom de l'équipe. */
+    private Node clubWithName(String clubId, String clubName, double logoSize, boolean showLogo) {
         Label nameLbl = new Label(clubName != null && !clubName.isBlank() ? clubName : "");
         nameLbl.setStyle("-fx-text-fill:" + Theme.TEXT_SECONDARY + ";-fx-font-size:11px;");
-        HBox box = new HBox(6, ClubLogos.cellNode(clubId, clubName, logoSize), nameLbl);
+        HBox box = showLogo
+                ? new HBox(6, ClubLogos.cellNode(clubId, clubName, logoSize), nameLbl)
+                : new HBox(nameLbl);
         box.setAlignment(Pos.CENTER_LEFT);
         return box;
     }
 
-    /** Colonnes du tableau TOP 15 : libellé, largeur %, alignement. */
+    /** Première nationalité d'une chaîne « France, Maroc » (ou {@code null} si vide). */
+    private static String firstNationality(String nationalities) {
+        if (nationalities == null || nationalities.isBlank()) return null;
+        return nationalities.split(",")[0].trim();
+    }
+
+    /** Colonnes du tableau TOP 15 (L1/LDC) : libellé, largeur %, alignement. */
     private static final String[] T15_HEADS = {"NOM", "ÉQUIPE", "ÂGE", "POSTE", "RATING", "SALAIRE", "PRIX"};
     private static final double[] T15_PCT   = {21, 28, 7, 10, 10, 12, 12};
     private static final HPos[]   T15_ALIGN = {
         HPos.LEFT, HPos.LEFT, HPos.CENTER, HPos.CENTER, HPos.CENTER, HPos.RIGHT, HPos.RIGHT};
 
+    /** Colonnes du tableau TOP 100 (WORLD) : pas de salaire, drapeau de nationalité après le nom. */
+    private static final String[] T15_HEADS_WORLD = {"NOM", "NAT.", "ÉQUIPE", "ÂGE", "POSTE", "RATING", "PRIX"};
+    private static final double[] T15_PCT_WORLD   = {20, 9, 24, 7, 10, 10, 20};
+    private static final HPos[]   T15_ALIGN_WORLD = {
+        HPos.LEFT, HPos.CENTER, HPos.LEFT, HPos.CENTER, HPos.CENTER, HPos.CENTER, HPos.RIGHT};
+
     private VBox topRatingTile(List<Player> league, String myClub) {
-        VBox tile = tile("TOP 15 LIGUE — RATING");
+        boolean scrollable = leagueIdx == 2;    // WORLD : classement élargi → défilement vertical
+        int topN = scrollable ? 100 : 15;
+        VBox tile = tile("TOP " + topN + " LIGUE — RATING");
         List<Player> top = league.stream()
                 .filter(p -> ratingValue(p) >= 0)
                 .sorted(Comparator.comparingDouble((Player p) -> -ratingValue(p)))
-                .limit(15).toList();
+                .limit(topN).toList();
         if (top.isEmpty()) { tile.getChildren().add(muted("—")); return tile; }
+
+        String[] heads = scrollable ? T15_HEADS_WORLD : T15_HEADS;
+        double[] pct   = scrollable ? T15_PCT_WORLD   : T15_PCT;
+        HPos[]   align = scrollable ? T15_ALIGN_WORLD : T15_ALIGN;
 
         GridPane g = new GridPane();
         g.setHgap(6); g.setVgap(3);
         g.setMaxWidth(Double.MAX_VALUE);
-        for (int c = 0; c < T15_PCT.length; c++) {
+        for (int c = 0; c < pct.length; c++) {
             ColumnConstraints cc = new ColumnConstraints();
-            cc.setPercentWidth(T15_PCT[c]); cc.setHgrow(Priority.ALWAYS); cc.setHalignment(T15_ALIGN[c]);
+            cc.setPercentWidth(pct[c]); cc.setHgrow(Priority.ALWAYS); cc.setHalignment(align[c]);
             g.getColumnConstraints().add(cc);
         }
-        for (int c = 0; c < T15_HEADS.length; c++) g.add(t15Head(T15_HEADS[c], T15_ALIGN[c]), c, 0);
+        for (int c = 0; c < heads.length; c++) g.add(t15Head(heads[c], align[c]), c, 0);
 
         int r = 1;
         for (Player p : top) {
-            boolean mine = isMine(p.club, myClub);
+            boolean mine = isMine(p.club, myClub) || isWorldMatch(p);
             double rv = ratingValue(p);
+            int c = 0;
             Label nameCell = t15Cell(p.name, HPos.LEFT, mine ? Theme.ACCENT : Theme.TEXT_PRIMARY, mine);
             installCopy(nameCell, p.name);
-            g.add(nameCell, 0, r);
-            Node clubCell = clubWithName(p.clubId, p.club, 18);   // logo + nom de l'équipe
+            g.add(nameCell, c++, r);
+            if (scrollable) {
+                // WORLD : drapeau de la première nationalité seulement, entre le nom et l'équipe.
+                Node flag = PlayerTableView.flagBox(firstNationality(p.nationalities), 18, 12);
+                GridPane.setHalignment(flag, HPos.CENTER);
+                g.add(flag, c++, r);
+            }
+            // WORLD : pas de logo (mélange clubs/sélections), juste le nom de l'équipe.
+            Node clubCell = clubWithName(p.clubId, p.club, 18, !scrollable);
             GridPane.setHalignment(clubCell, HPos.LEFT);
-            g.add(clubCell, 1, r);
-            g.add(t15Cell(p.age != null ? String.valueOf(p.age) : "—", HPos.CENTER, Theme.TEXT_SECONDARY, false), 2, r);
-            g.add(t15Pos(bestPosAbbr(p)), 3, r);
+            g.add(clubCell, c++, r);
+            g.add(t15Cell(p.age != null ? String.valueOf(p.age) : "—", HPos.CENTER, Theme.TEXT_SECONDARY, false), c++, r);
+            g.add(t15Pos(bestPosAbbr(p)), c++, r);
             g.add(t15Cell(rv >= 0 ? String.valueOf((int) Math.ceil(rv)) : "—",
-                    HPos.CENTER, OnzeView.ratingColor(p.rating), true), 4, r);
-            g.add(t15Cell(wageStr(p),  HPos.RIGHT, Theme.TEXT_SECONDARY, false), 5, r);
-            g.add(t15Cell(priceStr(p), HPos.RIGHT, Theme.TEXT_SECONDARY, false), 6, r);
+                    HPos.CENTER, OnzeView.ratingColor(p.rating), true), c++, r);
+            if (!scrollable) g.add(t15Cell(wageStr(p), HPos.RIGHT, Theme.TEXT_SECONDARY, false), c++, r);
+            g.add(t15Cell(priceStr(p), HPos.RIGHT, Theme.TEXT_SECONDARY, false), c++, r);
             r++;
         }
 
-        // Lignes réparties pour remplir la hauteur de la tuile (s'adapte à la taille d'écran) :
-        // en-tête à hauteur naturelle, puis chaque ligne de données grandit à parts égales.
         RowConstraints headRc = new RowConstraints();
         headRc.setValignment(javafx.geometry.VPos.CENTER);
         g.getRowConstraints().add(headRc);
-        for (int k = 0; k < top.size(); k++) {
-            RowConstraints rc = new RowConstraints();
-            rc.setVgrow(Priority.ALWAYS);
-            rc.setValignment(javafx.geometry.VPos.CENTER);
-            g.getRowConstraints().add(rc);
-        }
-        g.setMaxHeight(Double.MAX_VALUE);
-        VBox.setVgrow(g, Priority.ALWAYS);
 
-        tile.getChildren().add(g);
+        if (scrollable) {
+            // Classement élargi (WORLD) : hauteur de ligne fixe + défilement vertical
+            // (slider) plutôt que d'étirer 100 lignes dans la hauteur de la tuile.
+            for (int k = 0; k < top.size(); k++) {
+                RowConstraints rc = new RowConstraints();
+                rc.setMinHeight(26); rc.setPrefHeight(26);
+                rc.setValignment(javafx.geometry.VPos.CENTER);
+                g.getRowConstraints().add(rc);
+            }
+            ScrollPane scroll = new ScrollPane(g);
+            scroll.setFitToWidth(true);
+            scroll.setHbarPolicy(ScrollPane.ScrollBarPolicy.NEVER);
+            scroll.setStyle("-fx-background:transparent;-fx-background-color:transparent;");
+            // Défilement fonctionnel (molette/trackpad) mais slider invisible.
+            scroll.getStylesheets().add("data:text/css;base64," + Base64.getEncoder().encodeToString(
+                    (".scroll-bar:vertical{-fx-pref-width:0;-fx-max-width:0;-fx-opacity:0;}"
+                   + ".scroll-bar:horizontal{-fx-pref-height:0;-fx-max-height:0;-fx-opacity:0;}")
+                    .getBytes(StandardCharsets.UTF_8)));
+            VBox.setVgrow(scroll, Priority.ALWAYS);
+            tile.getChildren().add(scroll);
+        } else {
+            // Lignes réparties pour remplir la hauteur de la tuile (s'adapte à la taille d'écran).
+            for (int k = 0; k < top.size(); k++) {
+                RowConstraints rc = new RowConstraints();
+                rc.setVgrow(Priority.ALWAYS);
+                rc.setValignment(javafx.geometry.VPos.CENTER);
+                g.getRowConstraints().add(rc);
+            }
+            g.setMaxHeight(Double.MAX_VALUE);
+            VBox.setVgrow(g, Priority.ALWAYS);
+            tile.getChildren().add(g);
+        }
         return tile;
     }
 
@@ -692,7 +915,7 @@ public class LeagueDashboardView {
      * sélecteur de compo près du bouton import) avec, à chaque poste, le meilleur joueur
      * de la ligue naturel (note 20) à ce poste. Les postes répétés reçoivent des joueurs distincts.
      */
-    private VBox bestXiTile(List<Player> league, String myClub) {
+    private VBox bestXiTile(List<Player> league, String myClub, Runnable outerRender) {
         LineupService.Formation f = lineups.activeFormation();
         VBox tile = tile("MEILLEUR XI — " + f.name);
         tile.setMaxHeight(Double.MAX_VALUE);
@@ -701,17 +924,17 @@ public class LeagueDashboardView {
         body.setAlignment(Pos.CENTER);
         body.setMaxHeight(Double.MAX_VALUE);
         VBox.setVgrow(body, Priority.ALWAYS);
-
-        Runnable render = () -> body.getChildren().setAll(buildPitch(xiAgeFilter(league), f, myClub));
+        // {@code league} est déjà filtré par âge (le filtre TOUS/U21/U18 s'applique à tout le
+        // dashboard, pas seulement au terrain).
+        body.getChildren().setAll(buildPitch(league, f, myClub));
 
         HBox selRow = new HBox(segmentSelector(new String[]{"TOUS", "U21", "U18"}, xiAgeIdx,
-                Theme.BG_WINDOW, idx -> { xiAgeIdx = idx; render.run(); }));
+                Theme.BG_WINDOW, idx -> { xiAgeIdx = idx; outerRender.run(); }));
         selRow.setAlignment(Pos.CENTER);
         selRow.setMaxWidth(Double.MAX_VALUE);
         selRow.setPadding(new Insets(2, 0, 10, 0));
 
         tile.getChildren().addAll(selRow, body);
-        render.run();
         return tile;
     }
 
@@ -731,15 +954,17 @@ public class LeagueDashboardView {
         layer.setPickOnBounds(false);
 
         Map<String, List<Player>> byPos = new HashMap<>();
-        Map<String, Integer> used = new HashMap<>();
+        // Un même joueur peut avoir 20 à plusieurs postes (ex. DC et DD) : on le retire du
+        // vivier dès qu'il est affecté à un slot, pour ne jamais l'afficher deux fois sur le XI.
+        Set<Player> assigned = new HashSet<>();
         for (LineupService.Slot slot : f.slots) {
             String pt = slot.posType();
             List<Player> pool = byPos.computeIfAbsent(pt, k -> league.stream()
                     .filter(p -> lineups.rawPosValue(p, k) == 20)
                     .sorted(Comparator.comparingDouble(LeagueDashboardView::ratingValue).reversed())
                     .toList());
-            int i = used.merge(pt, 1, Integer::sum) - 1;
-            Player best = i < pool.size() ? pool.get(i) : null;
+            Player best = pool.stream().filter(p -> !assigned.contains(p)).findFirst().orElse(null);
+            if (best != null) assigned.add(best);
 
             Node badge = pitchBadge(pt, best, myClub);
             badge.setLayoutX(slot.x() * W - PITCH_BADGE_W / 2);
@@ -755,7 +980,7 @@ public class LeagueDashboardView {
     /** Emplacement terrain (même rendu que l'effectif) : maillot + barre de poste + nom + rating. */
     private Node pitchBadge(String posType, Player p, String myClub) {
         boolean has = p != null && p.name != null && !p.name.isBlank();
-        boolean mine = has && isMine(p.club, myClub);
+        boolean mine = has && (isMine(p.club, myClub) || isWorldMatch(p));
 
         Region jersey = OnzeView.jerseyNode(30, 24, has ? "#9aa0b2" : "#3a3d4a");
 
@@ -779,7 +1004,9 @@ public class LeagueDashboardView {
             Label nameLbl = new Label(display);
             nameLbl.setStyle("-fx-text-fill: " + Theme.TEXT_WHITE + "; -fx-font-size: 10px; -fx-font-weight: bold;");
             installCopy(nameLbl, p.name);   // clic = copie du nom complet
-            HBox nameRow = new HBox(nameLbl);
+            // Drapeau de la première nationalité devant le nom.
+            Node flag = PlayerTableView.flagBox(firstNationality(p.nationalities), 12, 8);
+            HBox nameRow = new HBox(4, flag, nameLbl);
             nameRow.setAlignment(Pos.CENTER);
             nameRow.setPadding(new Insets(2, 3, 1, 3));
 
@@ -793,17 +1020,27 @@ public class LeagueDashboardView {
             statRow.setAlignment(Pos.CENTER);
             statRow.setPadding(new Insets(0, 3, 1, 3));
 
-            javafx.scene.image.ImageView logoIv = ClubLogos.view(p.clubId, 16);   // logo du club
             Node teamNode;
-            if (logoIv != null) {
-                ClubLogos.installTooltip(logoIv, p.club);
-                teamNode = logoIv;
-            } else {
-                Label teamLbl = new Label(p.clubId != null ? p.clubId : "");   // repli sur l'id
+            if (leagueIdx == 2) {
+                // WORLD : pas de recherche de logo, juste le nom du club/de la sélection.
+                Label teamLbl = new Label(p.club != null && !p.club.isBlank() ? p.club : (p.clubId != null ? p.clubId : ""));
                 teamLbl.setMaxWidth(PITCH_BADGE_W - 8);
+                teamLbl.setTextOverrun(javafx.scene.control.OverrunStyle.ELLIPSIS);
                 teamLbl.setStyle("-fx-text-fill: " + (mine ? Theme.ACCENT : Theme.TEXT_MUTED) + "; -fx-font-size: 8px;"
                         + (mine ? " -fx-font-weight: bold;" : ""));
                 teamNode = teamLbl;
+            } else {
+                javafx.scene.image.ImageView logoIv = ClubLogos.view(p.clubId, 16);   // logo du club
+                if (logoIv != null) {
+                    ClubLogos.installTooltip(logoIv, p.club);
+                    teamNode = logoIv;
+                } else {
+                    Label teamLbl = new Label(p.clubId != null ? p.clubId : "");   // repli sur l'id
+                    teamLbl.setMaxWidth(PITCH_BADGE_W - 8);
+                    teamLbl.setStyle("-fx-text-fill: " + (mine ? Theme.ACCENT : Theme.TEXT_MUTED) + "; -fx-font-size: 8px;"
+                            + (mine ? " -fx-font-weight: bold;" : ""));
+                    teamNode = teamLbl;
+                }
             }
             HBox teamRow = new HBox(teamNode);
             teamRow.setAlignment(Pos.CENTER);
@@ -915,29 +1152,40 @@ public class LeagueDashboardView {
      * Disposition principale en 3 tiers de largeur :
      * <ul>
      *   <li>colonne 1 : graphique rating (pleine hauteur) ;</li>
-     *   <li>colonne 2 : attributs (haut) puis TOP 15 (bas) ;</li>
+     *   <li>colonne 2 : attributs (haut) puis TOP 15 (bas) — sur WORLD, attributs masqués et
+     *       TOP 15 agrandi pour occuper toute la colonne ;</li>
      *   <li>colonne 3 : salaires (haut) puis meilleur XI (bas).</li>
      * </ul>
      */
-    private Node mainLayout(List<Player> l, List<Player> fullLeague, String myClub) {
-        Node chart = teamRatingChart(l, myClub);
+    private Node mainLayout(List<Player> l, List<Player> selected, List<Player> selectedFull, String myClub, Runnable fullRefresh) {
+        // Graphique rating moyen par équipe : vue d'ensemble non filtrée par la recherche WORLD
+        // (surbrillance uniquement, cf. isWorldMatch/isWorldNationMatch) ;
+        // cliquer une barre sélectionne cette nation dans la recherche (fullRefresh).
+        Node chart = teamRatingChart(l, myClub, fullRefresh);
 
         // Tuile du bas (TOP 15) étirée pour combler la hauteur de la colonne → bord bas
         // aligné avec le graphique (col 1) et le terrain (col 3), pas d'espace vide.
-        VBox topTile = topRatingTile(l, myClub);
+        // Restreinte au club/nation recherché(e) sur WORLD.
+        VBox topTile = topRatingTile(selected, myClub);
         topTile.setMaxHeight(Double.MAX_VALUE);
-        VBox col2 = new VBox(12, statCompareTile(l, myClub), topTile);
+        // Tuile attributs masquée sur WORLD (pas d'attributs comparables pour un mélange
+        // clubs/sélections) : le TOP 15 récupère l'espace libéré.
+        VBox col2 = leagueIdx == 2 ? new VBox(12, topTile) : new VBox(12, statCompareTile(selected, myClub), topTile);
         VBox.setVgrow(topTile, Priority.ALWAYS);
-        VBox col3 = bestXiTile(fullLeague, myClub);   // terrain indépendant du filtre TOUS/CHAMP/GARDIENS
+        // Terrain indépendant du filtre TOUS/CHAMP/GARDIENS, restreint au club/nation recherché(e).
+        VBox col3 = bestXiTile(selectedFull, myClub, fullRefresh);
         col2.setMaxWidth(Double.MAX_VALUE);
         col3.setMaxWidth(Double.MAX_VALUE);
         col3.setMaxHeight(Double.MAX_VALUE);   // s'étire pour centrer le terrain verticalement
 
+        // Répartition des largeurs : tiers égaux, sauf sur WORLD où la tuile TOP joueurs
+        // (colonne 2) est agrandie aux dépens du graphique rating moyen par équipe (colonne 1).
+        double[] colPct = leagueIdx == 2 ? new double[]{18, 52, 30} : new double[]{100.0 / 3, 100.0 / 3, 100.0 / 3};
         GridPane g = new GridPane();
         g.setHgap(12);
-        for (int i = 0; i < 3; i++) {
+        for (double pct : colPct) {
             ColumnConstraints c = new ColumnConstraints();
-            c.setPercentWidth(100.0 / 3); c.setHgrow(Priority.ALWAYS); c.setFillWidth(true);
+            c.setPercentWidth(pct); c.setHgrow(Priority.ALWAYS); c.setFillWidth(true);
             g.getColumnConstraints().add(c);
         }
         for (Node n : new Node[]{chart, col2, col3}) {
@@ -1006,6 +1254,21 @@ public class LeagueDashboardView {
 
     private static double avgRating(List<Player> players) {
         return players.stream().mapToDouble(LeagueDashboardView::ratingValue).filter(v -> v >= 0).average().orElse(0);
+    }
+
+    /**
+     * Note moyenne des {@code n} meilleurs joueurs (classés par rating) d'une équipe ou
+     * d'une nation — évite qu'un effectif profond (réserve, jeunes) ne dilue la moyenne.
+     */
+    private static double avgRatingTopN(List<Player> players, int n) {
+        return players.stream()
+                .mapToDouble(LeagueDashboardView::ratingValue)
+                .filter(v -> v >= 0)
+                .boxed()
+                .sorted(Comparator.reverseOrder())
+                .limit(n)
+                .mapToDouble(Double::doubleValue)
+                .average().orElse(0);
     }
 
     /** Effectif minimal pour qu'un club soit considéré comme un vrai club de la ligue. */

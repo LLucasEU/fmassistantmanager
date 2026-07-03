@@ -94,6 +94,7 @@ public class AppController {
     private TabContext scoutingCtx;
     private TabContext leagueCtx;
     private TabContext leagueCtx2;   // Ligue des Champions (LDC)
+    private TabContext worldCtx;     // Meilleurs clubs/sélections mondiaux (WORLD)
     private TabContext youthCtx;
     private LeagueDashboardView leagueDashboardView;
     private Runnable leagueRefresh;   // re-rendu du League Dashboard (compo, etc.)
@@ -1032,9 +1033,10 @@ public class AppController {
      * (mes joueurs comparés à l'ensemble de la ligue importée).
      */
     private Node buildLeagueDashboardContent() {
-        // Contextes minimaux (pas de tableau) : stockage + import + cache. L1 et LDC.
+        // Contextes minimaux (pas de tableau) : stockage + import + cache. L1, LDC et WORLD.
         leagueCtx  = newLeagueCtx("league");
         leagueCtx2 = newLeagueCtx("ldc");
+        worldCtx   = newLeagueCtx("world");
 
         leagueDashboardView = new LeagueDashboardView(scorer, lineups);
         StackPane container = new StackPane();
@@ -1044,16 +1046,19 @@ public class AppController {
                 leagueDashboardView.build(
                         new ArrayList<>(leagueCtx.allPlayers),
                         new ArrayList<>(leagueCtx2.allPlayers),
+                        new ArrayList<>(worldCtx.allPlayers),
                         clubCtx != null ? new ArrayList<>(clubCtx.allPlayers) : List.of()));
         leagueRefresh = refresh;   // permet de rafraîchir au changement de composition
 
         leagueCtx.allPlayers.addListener((ListChangeListener<Player>) c -> refresh.run());
         leagueCtx2.allPlayers.addListener((ListChangeListener<Player>) c -> refresh.run());
+        worldCtx.allPlayers.addListener((ListChangeListener<Player>) c -> refresh.run());
         if (clubCtx != null)
             clubCtx.allPlayers.addListener((ListChangeListener<Player>) c -> refresh.run());
 
         String c1 = cache.loadExport("league"); if (c1 != null) loadPlayers(c1, leagueCtx);
         String c2 = cache.loadExport("ldc");    if (c2 != null) loadPlayers(c2, leagueCtx2);
+        String c3 = cache.loadExport("world");  if (c3 != null) loadPlayers(c3, worldCtx);
 
         refresh.run();
         return container;
@@ -1126,15 +1131,25 @@ public class AppController {
     // ─── Import FMRTE ─────────────────────────────────────────────────────────────
 
     /**
-     * Importe les joueurs depuis le presse-papier dans l'onglet Scouting.
+     * Importe les joueurs depuis le presse-papier dans l'onglet Scouting (remplace l'existant).
      */
     private void importFromClipboard(TabContext ctx) {
+        importFromClipboard(ctx, false);
+    }
+
+    /**
+     * Importe les joueurs depuis le presse-papier.
+     *
+     * @param append {@code true} : ajoute aux joueurs déjà importés au lieu de les remplacer
+     *               (utilisé pour les joueurs scoutés, importés par lots successifs)
+     */
+    private void importFromClipboard(TabContext ctx, boolean append) {
         String raw = javafx.scene.input.Clipboard.getSystemClipboard().getString();
         if (raw == null || raw.isBlank()) {
             ctx.status.setText("Presse-papier vide — copie d'abord les joueurs depuis FMRTE (Ctrl+C)");
             return;
         }
-        loadPlayers(raw, ctx);
+        loadPlayers(raw, ctx, append);
     }
 
     /**
@@ -1194,17 +1209,38 @@ public class AppController {
         return sb.toString();
     }
 
-    /** Parse, trie par rating et affiche les joueurs depuis le texte brut TSV. */
+    /** Parse, trie par rating et affiche les joueurs depuis le texte brut TSV (remplace l'existant). */
     private void loadPlayers(String raw, TabContext ctx) {
+        loadPlayers(raw, ctx, false);
+    }
+
+    /**
+     * Parse, trie par rating et affiche les joueurs depuis le texte brut TSV.
+     *
+     * @param append {@code true} : ajoute les joueurs importés à ceux déjà présents (et au TSV
+     *               en cache) au lieu de les remplacer.
+     */
+    private void loadPlayers(String raw, TabContext ctx, boolean append) {
         try {
             List<Player> players = parser.parse(raw);
-            ctx.allPlayers.setAll(players);
+            if (append && !ctx.allPlayers.isEmpty()) {
+                List<Player> merged = new ArrayList<>(ctx.allPlayers);
+                merged.addAll(players);
+                ctx.allPlayers.setAll(merged);
+                if (!players.isEmpty()) {
+                    String previous = cache.loadExport(ctx.cacheKey);
+                    String combined = (previous != null && !previous.isBlank()) ? previous + "\n" + raw : raw;
+                    cache.saveExport(ctx.cacheKey, combined);
+                }
+            } else {
+                ctx.allPlayers.setAll(players);
+                if (!players.isEmpty()) cache.saveExport(ctx.cacheKey, raw);
+            }
             sortByRating(ctx);
-            if (!players.isEmpty()) cache.saveExport(ctx.cacheKey, raw);
             ctx.refreshStatus();
             ctx.status.setText(players.isEmpty()
                     ? "Aucun joueur détecté — vérifie le format du collage"
-                    : "" + players.size() + " joueurs importés · classés par rating");
+                    : "" + players.size() + (append ? " joueurs ajoutés" : " joueurs importés") + " · classés par rating");
         } catch (Exception ex) {
             ctx.status.setText("Erreur parsing : " + ex.getMessage());
         }
@@ -1959,7 +1995,7 @@ public class AppController {
         }
         joueurs.add(new ImportRow("Joueurs", "Base de donnée", "Scout", "scouting",
                 () -> scoutingCtx != null ? scoutingCtx.allPlayers.size() : 0,
-                () -> { if (scoutingCtx != null) importFromClipboard(scoutingCtx); },
+                () -> { if (scoutingCtx != null) importFromClipboard(scoutingCtx, true); },
                 this::deleteScouting));
 
         // ── Joueurs - Ligue (analyse concurrentielle) ──
@@ -1972,6 +2008,10 @@ public class AppController {
                 () -> leagueCtx2 != null ? leagueCtx2.allPlayers.size() : 0,
                 () -> { if (leagueCtx2 != null) importFromClipboard(leagueCtx2); },
                 this::deleteLdc));
+        joueursLigue.add(new ImportRow("Joueurs - Ligue", "Base de donnée", "World", "world",
+                () -> worldCtx != null ? worldCtx.allPlayers.size() : 0,
+                () -> { if (worldCtx != null) importFromClipboard(worldCtx); },
+                this::deleteWorld));
 
         // ── Staff ──
         List<ImportRow> staff = new ArrayList<>();
@@ -1991,7 +2031,7 @@ public class AppController {
 
         VBox sections = new VBox(16,
                 buildImportSection("Joueurs",        joueurs,      refresh),
-                buildImportSection("Joueurs - Ligue", joueursLigue, refresh),
+                buildImportSection("Joueurs - Ligue & World", joueursLigue, refresh),
                 buildImportSection("Staff",          staff,        refresh),
                 buildImportSection("Club",           club,         refresh));
         sections.setMaxWidth(Double.MAX_VALUE);
@@ -2139,6 +2179,12 @@ public class AppController {
         if (leagueCtx2 == null) return;
         leagueCtx2.allPlayers.clear();
         cache.deleteExport("ldc");
+    }
+
+    private void deleteWorld() {
+        if (worldCtx == null) return;
+        worldCtx.allPlayers.clear();
+        cache.deleteExport("world");
     }
 
     private void deleteStaff(boolean isMy) {
